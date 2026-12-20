@@ -1,0 +1,4 @@
+[fmt]
+flavor = "oxfmt"
+printWidth = 120
+singleQuote = true

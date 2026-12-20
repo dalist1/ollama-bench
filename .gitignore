@@ -25,3 +25,6 @@ yarn-error.log*
 # Local Ollama test artifacts
 .tools/
 .ollama-models/
+
+# Native executable (bun run build:native)
+build/

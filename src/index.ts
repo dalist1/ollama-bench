@@ -1,12 +1,17 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 
+import { freemem } from 'node:os';
+
+import { version as TOOL_VERSION } from '../package.json';
 import {
-  Ollama,
-  type GenerateRequest,
-  type GenerateResponse,
-  type ModelResponse,
-  type ProgressResponse,
-} from 'ollama';
+  type GenerateChunk,
+  isDirectCloudHost,
+  isLocalHost,
+  type ModelInfo,
+  OllamaClient,
+  type ThinkLevel,
+  type ThinkOption,
+} from './ollama.ts';
 
 /* -------------------------------------------------------------------------- */
 /*  Terminal styling                                                          */
@@ -40,10 +45,7 @@ const isTTY = process.stdout.isTTY === true;
 /**
  * Whether ANSI colors should be emitted. Honors NO_COLOR / FORCE_COLOR and TTY.
  */
-const useColor =
-  !('NO_COLOR' in process.env) &&
-  process.env.TERM !== 'dumb' &&
-  (isTTY || 'FORCE_COLOR' in process.env);
+const useColor = !('NO_COLOR' in process.env) && process.env.TERM !== 'dumb' && (isTTY || 'FORCE_COLOR' in process.env);
 
 /**
  * Applies color to the given text (no-op when colors are disabled).
@@ -104,7 +106,7 @@ function fmtRate(rate: number): string {
  */
 class Spinner {
   private frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  private timer: NodeJS.Timeout | null = null;
+  private timer: Timer | null = null;
   private i = 0;
   private static get tty(): boolean {
     return process.stderr.isTTY === true;
@@ -119,7 +121,7 @@ class Spinner {
       return this;
     }
     this.timer = setInterval(() => {
-      const frame = colorize(this.frames[this.i], 'cyan');
+      const frame = colorize(this.frames[this.i] ?? '', 'cyan');
       process.stderr.write(`\r${frame} ${this.text}\x1b[K`);
       this.i = (this.i + 1) % this.frames.length;
     }, 80);
@@ -176,9 +178,6 @@ interface BenchmarkResult {
   contextLength?: number;
 }
 
-type ThinkLevel = 'low' | 'medium' | 'high' | 'max';
-type ThinkOption = boolean | ThinkLevel | undefined;
-
 /**
  * Parsed command-line options.
  */
@@ -192,6 +191,8 @@ interface CliOptions {
   numPredict: number;
   seed: number;
   keepAlive: string;
+  unload: boolean; // free the memory once a model is done
+  threads?: number;
   json: boolean;
   host?: string;
   demo: boolean;
@@ -200,7 +201,6 @@ interface CliOptions {
 }
 
 const DEFAULT_PROMPT = 'Explain the theory of relativity in simple terms.';
-const TOOL_VERSION = '1.3.0';
 const THINK_LEVELS = new Set<ThinkLevel>(['low', 'medium', 'high', 'max']);
 
 /* -------------------------------------------------------------------------- */
@@ -221,6 +221,7 @@ export function parseArgs(argv: string[]): CliOptions {
     numPredict: 256,
     seed: 42,
     keepAlive: '5m',
+    unload: true,
     json: false,
     demo: false,
     help: false,
@@ -228,7 +229,7 @@ export function parseArgs(argv: string[]): CliOptions {
   };
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+    const arg = argv[i] ?? '';
     const next = (option: string): string => {
       const value = argv[++i];
       if (value === undefined) throw new Error(`${option} requires a value`);
@@ -268,9 +269,15 @@ export function parseArgs(argv: string[]): CliOptions {
     else if (arg.startsWith('--tokens=')) opts.numPredict = positiveInt(arg.slice('--tokens='.length), '--tokens');
     else if (arg === '--seed') opts.seed = integer(next(arg), arg);
     else if (arg.startsWith('--seed=')) opts.seed = integer(arg.slice('--seed='.length), '--seed');
-    else if (arg === '--keep-alive') opts.keepAlive = next(arg);
-    else if (arg.startsWith('--keep-alive=')) opts.keepAlive = arg.slice('--keep-alive='.length);
-    else if (arg === '--host') opts.host = next(arg);
+    else if (arg === '--threads') opts.threads = positiveInt(next(arg), arg);
+    else if (arg.startsWith('--threads=')) opts.threads = positiveInt(arg.slice('--threads='.length), '--threads');
+    else if (arg === '--keep-alive') {
+      opts.keepAlive = next(arg);
+      opts.unload = false;
+    } else if (arg.startsWith('--keep-alive=')) {
+      opts.keepAlive = arg.slice('--keep-alive='.length);
+      opts.unload = false;
+    } else if (arg === '--host') opts.host = next(arg);
     else if (arg.startsWith('--host=')) opts.host = arg.slice('--host='.length);
     else if (arg.startsWith('-')) throw new Error(`Unknown option: ${arg}`);
     else if (!opts.models.includes(arg)) opts.models.push(arg);
@@ -303,7 +310,8 @@ ${b('OPTIONS')}
   ${c('--runs <n>')}                 Repeat each model n times and average (default: 1)
   ${c('--tokens <n>')}               Maximum output tokens per run (default: 256)
   ${c('--seed <n>')}                 Generation seed for repeatability (default: 42)
-  ${c('--keep-alive <duration>')}     Keep models loaded between runs (default: 5m)
+  ${c('--threads <n>')}              CPU threads to use (default: Ollama's choice)
+  ${c('--keep-alive <duration>')}     Keep models loaded afterwards (default: unload when done)
   ${c('--pull')}                     Refresh models even when already installed
   ${c('--host <url>')}               Server URL (default: OLLAMA_HOST or localhost:11434)
   ${c('--json')}                     Emit machine-readable JSON instead of the report
@@ -323,10 +331,9 @@ ${b('EXAMPLES')}
 /* -------------------------------------------------------------------------- */
 
 /** Verifies that the configured Ollama API is reachable. */
-async function ensureServer(client: Ollama, directCloud: boolean): Promise<string> {
+async function ensureServer(client: OllamaClient, directCloud: boolean): Promise<string> {
   try {
-    const { version } = await client.version();
-    return version;
+    return await client.version();
   } catch {
     if (directCloud) {
       throw new Error('Could not reach the ollama.com API; check OLLAMA_API_KEY and your network');
@@ -346,21 +353,18 @@ export function modelRefMatches(requested: string, candidate: string): boolean {
   return canonicalModelRef(requested).toLowerCase() === canonicalModelRef(candidate).toLowerCase();
 }
 
-function findModel(models: ModelResponse[], requested: string): ModelResponse | undefined {
-  return models.find(
-    (model) => modelRefMatches(requested, model.name) || modelRefMatches(requested, model.model),
-  );
+function findModel(models: ModelInfo[], requested: string): ModelInfo | undefined {
+  return models.find((model) => modelRefMatches(requested, model.name) || modelRefMatches(requested, model.model));
 }
 
 /**
  * Pulls a model, rendering a live progress bar with percentage.
  */
-async function pullModel(client: Ollama, model: string): Promise<boolean> {
+async function pullModel(client: OllamaClient, model: string): Promise<boolean> {
   const spinner = new Spinner(colorize(`Pulling ${model}…`, 'blue')).start();
-  const start = performance.now();
+  const start = Bun.nanoseconds();
   try {
-    const stream = await client.pull({ model, stream: true });
-    for await (const part of stream as AsyncIterable<ProgressResponse>) {
+    for await (const part of client.pull(model)) {
       if (part.total && part.completed) {
         const pct = Math.min(100, (part.completed / part.total) * 100);
         const width = 24;
@@ -375,7 +379,7 @@ async function pullModel(client: Ollama, model: string): Promise<boolean> {
       }
     }
     spinner.stop();
-    const elapsed = (performance.now() - start) / 1000;
+    const elapsed = (Bun.nanoseconds() - start) / 1e9;
     console.error(colorize(`✓ ${model} ready ${colorize(`(${fmtDuration(elapsed)})`, 'gray')}`, 'green'));
     return true;
   } catch (error) {
@@ -387,13 +391,13 @@ async function pullModel(client: Ollama, model: string): Promise<boolean> {
 
 interface PreparedModel {
   ready: boolean;
-  local?: ModelResponse;
+  local?: ModelInfo;
   error?: string;
 }
 
 /** Pulls only models that are missing, unless an explicit refresh was requested. */
 async function prepareModels(
-  client: Ollama,
+  client: OllamaClient,
   models: string[],
   forcePull: boolean,
   directCloud: boolean,
@@ -406,9 +410,9 @@ async function prepareModels(
     return prepared;
   }
 
-  let installed: ModelResponse[] = [];
+  let installed: ModelInfo[] = [];
   try {
-    installed = (await client.list()).models;
+    installed = await client.list();
   } catch {
     // Pulling is the safe fallback for older or API-compatible custom servers.
     forcePull = true;
@@ -460,46 +464,43 @@ function rate(count: number, seconds: number): number {
  * Runs a single streamed generation and captures timing samples.
  */
 async function runOnce(
-  client: Ollama,
+  client: OllamaClient,
   model: string,
   prompt: string,
   think: ThinkOption,
   numPredict: number,
   seed: number,
   keepAlive: string,
+  threads?: number,
 ): Promise<RunSample> {
-  const start = performance.now();
+  const start = Bun.nanoseconds();
   let firstTokenAt = 0;
   let firstResponseAt = 0;
   let thinkStartAt = 0;
   let thinkingChars = 0;
-  let final: GenerateResponse | undefined;
+  let final: GenerateChunk | undefined;
 
-  // The current API supports `max`; ollama-js 0.6.3's declaration has not
-  // caught up yet, hence the narrow compatibility cast at this boundary.
-  const request = {
+  const stream = client.generate({
     model,
     prompt,
     think,
-    stream: true,
     keep_alive: keepAlive,
-    options: { num_predict: numPredict, seed },
-  } satisfies Omit<GenerateRequest, 'think'> & { think?: ThinkOption; stream: true };
-  const stream = await client.generate(request as unknown as GenerateRequest & { stream: true });
+    options: { num_predict: numPredict, seed, num_thread: threads },
+  });
 
-  for await (const chunk of stream as AsyncIterable<GenerateResponse>) {
-    const now = performance.now();
+  for await (const chunk of stream) {
+    const now = Bun.nanoseconds();
     if (chunk.thinking) {
-      if (!thinkStartAt) thinkStartAt = now;
+      thinkStartAt ||= now;
       thinkingChars += chunk.thinking.length;
     }
-    if (chunk.response && !firstResponseAt) firstResponseAt = now;
-    if ((chunk.response || chunk.thinking) && !firstTokenAt) firstTokenAt = now;
+    if (chunk.response) firstResponseAt ||= now;
+    if (chunk.response || chunk.thinking) firstTokenAt ||= now;
     if (chunk.done) final = chunk;
   }
 
   if (!final) throw new Error('No response received from server');
-  const end = performance.now();
+  const end = Bun.nanoseconds();
 
   return {
     loadTime: (final.load_duration ?? 0) / 1e9,
@@ -508,12 +509,12 @@ async function runOnce(
     generationTime: (final.eval_duration ?? 0) / 1e9,
     evalCount: final.eval_count ?? 0,
     totalTime: (final.total_duration ?? 0) / 1e9,
-    ttft: firstTokenAt ? (firstTokenAt - start) / 1000 : 0,
-    timeToFirstResponse: firstResponseAt ? (firstResponseAt - start) / 1000 : 0,
-    wallTime: (end - start) / 1000,
+    ttft: firstTokenAt ? (firstTokenAt - start) / 1e9 : 0,
+    timeToFirstResponse: firstResponseAt ? (firstResponseAt - start) / 1e9 : 0,
+    wallTime: (end - start) / 1e9,
     thinkingChars,
     // Thinking precedes response chunks in Ollama's documented stream shape.
-    thinkingWallTime: thinkStartAt ? ((firstResponseAt || end) - thinkStartAt) / 1000 : 0,
+    thinkingWallTime: thinkStartAt ? ((firstResponseAt || end) - thinkStartAt) / 1e9 : 0,
   };
 }
 
@@ -545,10 +546,10 @@ function failedBenchmark(model: string, error: string): BenchmarkResult {
 }
 
 async function benchmarkModel(
-  client: Ollama,
+  client: OllamaClient,
   model: string,
   opts: CliOptions,
-  local?: ModelResponse,
+  local?: ModelInfo,
 ): Promise<BenchmarkResult> {
   // Omitting `think` uses Ollama's documented model default. This is faster
   // than a show() capability probe and works for GPT-OSS, where true is ignored.
@@ -561,7 +562,9 @@ async function benchmarkModel(
   try {
     for (let r = 0; r < opts.runs; r++) {
       if (opts.runs > 1) spinner.update(colorize(`Benchmarking ${label} — run ${r + 1}/${opts.runs}…`, 'blue'));
-      samples.push(await runOnce(client, model, opts.prompt, think, opts.numPredict, opts.seed, opts.keepAlive));
+      samples.push(
+        await runOnce(client, model, opts.prompt, think, opts.numPredict, opts.seed, opts.keepAlive, opts.threads),
+      );
     }
     spinner.stop();
   } catch (error) {
@@ -587,10 +590,10 @@ async function benchmarkModel(
   let quantization = local?.details?.quantization_level;
   let contextLength: number | undefined;
   try {
-    const { models } = await client.ps();
+    const models = await client.ps();
     const live = models.find(
       (running) => modelRefMatches(model, running.name) || modelRefMatches(model, running.model),
-    ) as (ModelResponse & { context_length?: number }) | undefined;
+    );
     if (live) {
       sizeBytes = live.size;
       sizeVramBytes = live.size_vram;
@@ -674,13 +677,25 @@ function renderResult(r: BenchmarkResult): void {
   }
 
   line('Load', fmtDuration(r.loadTime), pct(r.loadTime) + ' of total');
-  line('Prompt eval', fmtDuration(r.promptEvalTime), `${Math.round(r.promptEvalCount)} tok · ${fmtRate(r.promptTokensPerSecond)}`);
+  line(
+    'Prompt eval',
+    fmtDuration(r.promptEvalTime),
+    `${Math.round(r.promptEvalCount)} tok · ${fmtRate(r.promptTokensPerSecond)}`,
+  );
   line('First token (TTFT)', fmtDuration(r.ttft));
   if (r.thinking) {
-    line('Thinking', fmtDuration(r.thinkingTime), `${Math.round(r.thinkingChars)} chars · ${r.thinkingCharsPerSecond.toFixed(1)} chars/s`);
+    line(
+      'Thinking',
+      fmtDuration(r.thinkingTime),
+      `${Math.round(r.thinkingChars)} chars · ${r.thinkingCharsPerSecond.toFixed(1)} chars/s`,
+    );
     line('First answer token', r.timeToFirstResponse > 0 ? fmtDuration(r.timeToFirstResponse) : '—');
   }
-  line('Output eval', fmtDuration(r.generationTime), `${Math.round(r.evalCount)} tok · ${pct(r.generationTime)} of total`);
+  line(
+    'Output eval',
+    fmtDuration(r.generationTime),
+    `${Math.round(r.evalCount)} tok · ${pct(r.generationTime)} of total`,
+  );
   console.log();
   line(
     colorize('Speed', 'green'),
@@ -693,35 +708,40 @@ function renderResult(r: BenchmarkResult): void {
  * Renders an aligned comparison table ranking models by generation speed.
  */
 function renderTable(results: BenchmarkResult[]): void {
-  const ok = results.filter((r) => r.ok);
-  if (ok.length === 0) return;
-
-  const ranked = [...ok].sort((a, b) => b.tokensPerSecond - a.tokensPerSecond);
+  const ranked = results.filter((r) => r.ok).sort((a, b) => b.tokensPerSecond - a.tokensPerSecond);
   const best = ranked[0];
+  if (!best) return;
 
-  type Row = Record<string, string>;
   const headers = ['', 'Model', 'Params', 'Gen', 'Prompt', 'TTFT', 'Load', 'Total'];
-  const rows: Row[] = ranked.map((r, i) => ({
-    '': i === 0 ? '★' : `${i + 1}`,
-    Model: r.model + (r.thinking ? ' ◇' : ''),
-    Params: r.parameterSize ?? '—',
-    Gen: fmtRate(r.tokensPerSecond),
-    Prompt: fmtRate(r.promptTokensPerSecond),
-    TTFT: fmtDuration(r.ttft),
-    Load: fmtDuration(r.loadTime),
-    Total: fmtDuration(r.totalTime),
-  }));
+  const rows = ranked.map((r, i) => [
+    i === 0 ? '★' : `${i + 1}`,
+    r.model + (r.thinking ? ' ◇' : ''),
+    r.parameterSize ?? '—',
+    fmtRate(r.tokensPerSecond),
+    fmtRate(r.promptTokensPerSecond),
+    fmtDuration(r.ttft),
+    fmtDuration(r.loadTime),
+    fmtDuration(r.totalTime),
+  ]);
 
-  const widths = headers.map((h) => Math.max(h.length, ...rows.map((row) => row[h].length)));
+  // Bun.stringWidth counts terminal columns, so wide characters stay aligned.
+  const widths = headers.map((h, i) =>
+    Math.max(...[h, ...rows.map((row) => row[i] ?? '')].map((c) => Bun.stringWidth(c))),
+  );
   const fmtRow = (cells: string[]) =>
-    cells.map((c, i) => (i <= 1 ? c.padEnd(widths[i]) : c.padStart(widths[i]))).join('  ');
+    cells
+      .map((cell, i) => {
+        const padding = ' '.repeat((widths[i] ?? 0) - Bun.stringWidth(cell));
+        return i <= 1 ? cell + padding : padding + cell;
+      })
+      .join('  ');
 
   console.log(colorize('\nRanking', 'magenta'));
   console.log(colorize('═'.repeat(52), 'magenta'));
   console.log(colorize(fmtRow(headers), 'bold'));
-  console.log(colorize(headers.map((_, i) => '─'.repeat(widths[i])).join('  '), 'gray'));
-  ranked.forEach((r, i) => {
-    const cells = fmtRow(headers.map((h) => rows[i][h]));
+  console.log(colorize(widths.map((width) => '─'.repeat(width)).join('  '), 'gray'));
+  rows.forEach((row, i) => {
+    const cells = fmtRow(row);
     console.log(i === 0 ? colorize(cells, 'green') : cells);
   });
 
@@ -817,20 +837,47 @@ function demoResults(): BenchmarkResult[] {
 /*  Main                                                                      */
 /* -------------------------------------------------------------------------- */
 
-function isDirectCloudHost(host?: string): boolean {
-  if (!host) return false;
+/** Benchmarks one model, then frees its memory unless it was already loaded or should stay loaded. */
+async function benchmarkAndUnload(
+  client: OllamaClient,
+  model: string,
+  opts: CliOptions,
+  local: ModelInfo | undefined,
+  host: string | undefined,
+): Promise<BenchmarkResult> {
+  if (isDirectCloudHost(host)) return benchmarkModel(client, model, opts, local);
+
+  // If ps() fails we cannot tell, so assume someone else is using the model.
+  const wasLoaded = await client.ps().then(
+    (models) => findModel(models, model) !== undefined,
+    () => true,
+  );
+  if (!wasLoaded && local && isLocalHost(host) && local.size > freemem() * 0.8) {
+    console.error(
+      colorize(
+        `! ${model} is ${fmtBytes(local.size)} and only ${fmtBytes(freemem())} of memory is free; this computer may slow down`,
+        'yellow',
+      ),
+    );
+  }
+
+  const unload = async () => {
+    if (opts.unload && !wasLoaded) await client.unload(model).catch(() => {});
+  };
+  const interrupted = () => void unload().finally(() => process.exit(130));
+  process.once('SIGINT', interrupted);
   try {
-    const url = new URL(/^https?:\/\//i.test(host) ? host : `http://${host}`);
-    return url.hostname.toLowerCase() === 'ollama.com';
-  } catch {
-    return false;
+    return await benchmarkModel(client, model, opts, local);
+  } finally {
+    process.off('SIGINT', interrupted);
+    await unload();
   }
 }
 
 /**
  * Orchestrates argument parsing, model preparation, benchmarking and output.
  */
-export async function main(argv = process.argv.slice(2)): Promise<void> {
+export async function main(argv = Bun.argv.slice(2)): Promise<void> {
   const opts = parseArgs(argv);
 
   if (opts.help) return printHelp();
@@ -852,20 +899,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (opts.models.length === 0) {
     console.error(colorize('Error: specify at least one model.\n', 'red'));
     printHelp();
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  const host = opts.host ?? process.env.OLLAMA_HOST;
+  const host = opts.host ?? Bun.env.OLLAMA_HOST;
   const directCloud = isDirectCloudHost(host);
-  const apiKey = directCloud ? process.env.OLLAMA_API_KEY : undefined;
+  const apiKey = directCloud ? Bun.env.OLLAMA_API_KEY : undefined;
   if (directCloud && !apiKey) {
     throw new Error('OLLAMA_API_KEY is required when connecting directly to ollama.com');
   }
 
-  const client = new Ollama({
-    ...(host ? { host } : {}),
-    ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
-  });
+  using client = new OllamaClient(host, apiKey);
   const serverVersion = await ensureServer(client, directCloud);
 
   if (!opts.json) {
@@ -894,34 +939,42 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   for (const model of opts.models) {
     const state = prepared.get(model);
     const result = state?.ready
-      ? await benchmarkModel(client, model, opts, state.local)
+      ? await benchmarkAndUnload(client, model, opts, state.local, host)
       : failedBenchmark(model, state?.error ?? `model '${model}' is unavailable`);
     results.push(result);
     if (!opts.json) renderResult(result);
   }
 
   if (opts.json) {
-    console.log(JSON.stringify({
-      server: serverVersion,
-      prompt: opts.prompt,
-      settings: {
-        runs: opts.runs,
-        numPredict: opts.numPredict,
-        seed: opts.seed,
-        think: opts.noThink ? false : (opts.think ?? 'model-default'),
-        keepAlive: opts.keepAlive,
-      },
-      results,
-    }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          server: serverVersion,
+          prompt: opts.prompt,
+          settings: {
+            runs: opts.runs,
+            numPredict: opts.numPredict,
+            seed: opts.seed,
+            think: opts.noThink ? false : (opts.think ?? 'model-default'),
+            keepAlive: opts.keepAlive,
+            threads: opts.threads,
+            unload: opts.unload,
+          },
+          results,
+        },
+        null,
+        2,
+      ),
+    );
   } else if (results.filter((r) => r.ok).length > 1) {
     renderTable(results);
   }
 
   // Non-zero exit if every model failed.
-  if (results.every((r) => !r.ok)) process.exit(1);
+  if (results.every((r) => !r.ok)) process.exitCode = 1;
 }
 
-if (import.meta.url === import.meta.resolve(process.argv[1])) {
+if (import.meta.main) {
   main().catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     console.error(colorize(`Error: ${message}`, 'red'));
