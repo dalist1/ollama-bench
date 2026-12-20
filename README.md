@@ -111,7 +111,8 @@ Progress is written to stderr, leaving stdout as one parseable JSON object:
     "numPredict": 256,
     "seed": 42,
     "think": "model-default",
-    "keepAlive": "5m"
+    "keepAlive": "5m",
+    "unload": true
   },
   "results": [
     {
