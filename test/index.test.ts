@@ -26,7 +26,11 @@ afterEach(async () => {
 });
 
 /** A fake Ollama server that records what the client sends. */
-function fakeOllama(generate: () => Response, loaded: object[] = []) {
+function fakeOllama(
+  generate: () => Response,
+  loaded: object[] = [],
+  pull: () => Response = () => new Response('{"status":"pulling manifest"}\n{"status":"success"}\n'),
+) {
   const requests: string[] = [];
   const bodies: unknown[] = [];
   const server = Bun.serve({
@@ -38,6 +42,7 @@ function fakeOllama(generate: () => Response, loaded: object[] = []) {
       if (pathname === '/api/version') return Response.json({ version: 'test' });
       if (pathname === '/api/tags') return Response.json({ models: [INSTALLED] });
       if (pathname === '/api/ps') return Response.json({ models: loaded });
+      if (pathname === '/api/pull') return pull();
       if (pathname === '/api/generate') {
         const body = (await request.json()) as { keep_alive?: unknown };
         bodies.push(body);
@@ -193,6 +198,30 @@ describe('command line', () => {
     const output = JSON.parse(stdout) as { server: string; results: object[] };
     expect(output.server).toBe('test');
     expect(output.results[0]).toMatchObject({ ok: true, tokensPerSecond: 200 });
+  });
+
+  test('pulls before benchmarking when --pull is given', async () => {
+    const server = fakeOllama(() => ndjson({ response: 'Hi', done: false }, FINAL_CHUNK));
+    const { exitCode } = await runCli('--json', '--pull', '--host', server.url, 'qwen3');
+    expect(exitCode).toBe(0);
+    expect(server.requests.indexOf('POST /api/pull')).toBeGreaterThan(-1);
+    expect(server.requests.indexOf('POST /api/pull')).toBeLessThan(server.requests.indexOf('POST /api/generate'));
+  });
+
+  test('does not benchmark when the pull stream ends without success', async () => {
+    // A proxy or server that closes the stream at a line boundary mid-pull
+    // sends neither an error nor the final { status: 'success' } line.
+    const server = fakeOllama(
+      () => ndjson({ response: 'Hi', done: false }, FINAL_CHUNK),
+      [],
+      () => ndjson({ status: 'pulling manifest' }),
+    );
+    const { stdout, exitCode } = await runCli('--json', '--pull', '--host', server.url, 'qwen3');
+    expect(exitCode).toBe(1);
+    expect(server.requests).toContain('POST /api/pull');
+    expect(server.requests).not.toContain('POST /api/generate');
+    const output = JSON.parse(stdout) as { results: { ok: boolean; error?: string }[] };
+    expect(output.results[0]).toMatchObject({ ok: false, error: "failed to pull model 'qwen3'" });
   });
 
   test('leaves the model loaded when it already was, or when --keep-alive is given', async () => {

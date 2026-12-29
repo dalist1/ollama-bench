@@ -364,7 +364,9 @@ async function pullModel(client: OllamaClient, model: string): Promise<boolean> 
   const spinner = new Spinner(colorize(`Pulling ${model}…`, 'blue')).start();
   const start = Bun.nanoseconds();
   try {
+    let succeeded = false;
     for await (const part of client.pull(model)) {
+      if (part.status === 'success') succeeded = true;
       if (part.total && part.completed) {
         const pct = Math.min(100, (part.completed / part.total) * 100);
         const width = 24;
@@ -378,6 +380,10 @@ async function pullModel(client: OllamaClient, model: string): Promise<boolean> 
         spinner.update(colorize(`Pulling ${model} — ${part.status}…`, 'blue'));
       }
     }
+    // A stream that closes cleanly at a line boundary mid-pull sends no
+    // error, so only Ollama's final success status proves the pull finished.
+    // Without it the benchmark would run against a missing or stale model.
+    if (!succeeded) throw new Error('the pull stream ended before the model was ready');
     spinner.stop();
     const elapsed = (Bun.nanoseconds() - start) / 1e9;
     console.error(colorize(`✓ ${model} ready ${colorize(`(${fmtDuration(elapsed)})`, 'gray')}`, 'green'));
